@@ -16,26 +16,38 @@ async function readLogTail(file) {
 }
 
 // Only explicitly allowed read RPCs. No raw service data is returned to a renderer.
+function redactedTokenError() {
+  return Object.assign(new Error('AG 2.34+ 已隐藏命令行令牌'), { code: 'CSRF_TOKEN_REDACTED' });
+}
+
 class LanguageService {
   constructor({ profile, target = 'hub', parentPid, processes = discoverProcesses, readLog = readLogTail, transport = http.request } = {}) {
     Object.assign(this, { profile, target, parentPid, processes, readLog, transport });
     this.requests = new Set();
     this.generation = 0;
+    this.csrfRedactedUntil = 0;
     this.supportsIncrementalMetadata = true;
   }
 
   async discover() {
     if (this.server && Date.now() - this.discoveredAt < 15000) return this.server;
+    if (Date.now() < this.csrfRedactedUntil) throw redactedTokenError();
     if (this.discovering) return this.discovering;
     const generation = this.generation;
     const task = (async () => {
       const rows = await this.processes({ target: this.target, parentPid: this.parentPid });
       if (generation !== this.generation) throw new Error('采集已取消');
       let server;
+      const singleCsrf = rows.length === 1 ? rows[0].command?.match(/--csrf_token(?:=|\s+)"?([^\s"]+)/)?.[1] : null;
+      const missingCsrf = rows.length === 1 && typeof rows[0].command === 'string' && Boolean(rows[0].command.trim()) && !singleCsrf;
       if (this.target === 'ide') {
         if (rows.length !== 1) throw new Error('等待唯一的 IDE 对话后台');
+        if (missingCsrf) {
+          this.csrfRedactedUntil = Date.now() + 60000;
+          throw redactedTokenError();
+        }
         const row = rows[0];
-        const csrf = row.command?.match(/--csrf_token(?:=|\s+)"?([^\s"]+)/)?.[1];
+        const csrf = singleCsrf;
         const candidates = [];
         if (csrf) for (const port of [...row.ports].slice(0, 16)) {
           if (generation !== this.generation) throw new Error('采集已取消');
@@ -48,9 +60,19 @@ class LanguageService {
         }
         if (candidates.length === 1) server = candidates[0];
       } else {
+        let redactedError = null;
         for (const file of logPaths(this.profile)) {
           try { server = serverFromDiscovery(await this.readLog(file, 'utf8'), rows); break; }
-          catch { /* Try the next known host log path; do not expose paths or credentials. */ }
+          catch (error) {
+            if (error?.code === 'CSRF_TOKEN_REDACTED') { redactedError = error; break; }
+            /* Try the next known host log path; do not expose paths or credentials. */
+          }
+        }
+        if (generation !== this.generation) throw new Error('采集已取消');
+        if (!server && !redactedError && missingCsrf) redactedError = redactedTokenError();
+        if (redactedError) {
+          this.csrfRedactedUntil = Date.now() + 60000;
+          throw redactedError;
         }
       }
       if (!server) throw new Error(rows.length > 1 ? '多个 AG 后台，暂不采集' : '等待 AG 本地统计接口');
@@ -182,6 +204,7 @@ class LanguageService {
     this.generation++;
     this.server = null;
     this.discovering = null;
+    this.csrfRedactedUntil = 0;
     for (const request of this.requests) request.destroy();
     this.requests.clear();
   }

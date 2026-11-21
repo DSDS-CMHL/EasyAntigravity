@@ -1,8 +1,12 @@
 const test = require('node:test');
 const assert = require('node:assert/strict');
+const fs = require('node:fs');
 const http = require('node:http');
+const os = require('node:os');
+const path = require('node:path');
 const { once } = require('node:events');
 const { ContextMonitor, summarizeMetadata, resolveEndpointModel, seconds } = require('../features/context-monitor');
+const { TranscriptContext, transcriptPath, inferReferenceMaxTokens } = require('../features/transcript-context');
 const { LanguageService } = require('../adapters/desktop/language-service');
 const { serverFromDiscovery, parseNetstat, parsePs, parseLsof } = require('../adapters/desktop/language-service-discovery');
 const { CdpHub } = require('../adapters/desktop/cdp');
@@ -219,4 +223,129 @@ test('endpoint model extracts Protobuf 1.19 responseModel separately from UI dis
   assert.equal(resolveEndpointModel({ chatModel: { model: 'gemini-3.8-flash-k' } }), 'gemini-3.8-flash-k');
   assert.equal(resolveEndpointModel({ chatModel: { responseModel: 'bad\nvalue' } }), null);
   assert.equal(resolveEndpointModel({ chatModel: { responseModel: '<script>' } }), null);
+});
+
+test('AG 2.34+ redacted --csrf_token throws CSRF_TOKEN_REDACTED and enters 60s discovery backoff', async () => {
+  const redactedRows = [{ pid: 12, command: '/app/language_server_macos_arm --read_host_bridge_token_from_stdin', ports: new Set([4001]) }];
+  assert.throws(
+    () => serverFromDiscovery('listening on random port at 4001 for HTTP\n', redactedRows),
+    err => err?.code === 'CSRF_TOKEN_REDACTED'
+  );
+
+  let processCalls = 0;
+  const hubClient = new LanguageService({
+    profile: 'unused',
+    processes: async () => { processCalls++; return redactedRows; },
+    readLog: async () => 'listening on random port at 4001 for HTTP\n'
+  });
+  await assert.rejects(hubClient.discover(), err => err?.code === 'CSRF_TOKEN_REDACTED');
+  await assert.rejects(hubClient.discover(), err => err?.code === 'CSRF_TOKEN_REDACTED');
+  assert.equal(processCalls, 1, 'Redacted token discovery must cool down for 60s instead of polling ps/PowerShell');
+  hubClient.reset();
+  await assert.rejects(hubClient.discover(), err => err?.code === 'CSRF_TOKEN_REDACTED');
+  assert.equal(processCalls, 2);
+
+  const ideClient = new LanguageService({ target: 'ide', processes: async () => redactedRows });
+  await assert.rejects(ideClient.discover(), err => err?.code === 'CSRF_TOKEN_REDACTED');
+});
+
+test('TranscriptContext reads tail usage safely, infers reference capacity, caches stat, and strips content', async t => {
+  const brainDir = fs.mkdtempSync(path.join(os.tmpdir(), 'easyag-transcript-'));
+  t.after(() => fs.rmSync(brainDir, { recursive: true, force: true }));
+  assert.equal(transcriptPath('../escape', brainDir), null);
+  const file = transcriptPath(id, brainDir);
+  fs.mkdirSync(path.dirname(file), { recursive: true });
+
+  const filler = JSON.stringify({ type: 'USER_INPUT', content: 'x'.repeat(2000) }) + '\n';
+  const targetLine = JSON.stringify({
+    type: 'PLANNER_RESPONSE',
+    model: 'gemini-4-neon-xhigh',
+    input_tokens: 77000,
+    cache_read_tokens: 400000,
+    output_tokens: 350,
+    content: 'secret response text',
+    thinking: 'secret internal reasoning',
+    tool_calls: [{ name: 'secret_tool' }],
+    error: 'secret error'
+  }) + '\n';
+  fs.writeFileSync(file, filler.repeat(160) + targetLine, 'utf8');
+
+  let tailReads = 0;
+  const { readFileTail } = require('../features/transcript-context');
+  const tc = new TranscriptContext({
+    brainDir,
+    readTail: async (p, bytes) => { tailReads++; return readFileTail(p, bytes); }
+  });
+  const first = await tc.sample(id);
+  assert.equal(first.state, 'live');
+  assert.equal(first.source, 'transcript');
+  assert.equal(first.speed, null);
+  assert.equal(first.context.usedTokens, 477000);
+  assert.equal(first.context.cacheReadTokens, 400000);
+  assert.equal(first.context.outputTokens, 350);
+  assert.equal(first.context.maxTokens, 512000);
+  assert.equal(first.context.maxTokensEstimated, true);
+  assert.ok(Math.abs(first.context.usedFraction - 477000 / 512000) < 1e-9);
+  assert.equal(first.context.endpointModel, 'gemini-4-neon-xhigh');
+  assert.doesNotMatch(JSON.stringify(first), /secret response|secret internal|secret_tool|secret error/);
+
+  const second = await tc.sample(id);
+  assert.equal(second.context.usedTokens, 477000);
+  assert.equal(tailReads, 1, 'Unchanged stat should hit LRU cache without re-reading');
+
+  // Verify 1MB retry when >262KB of non-planner records follow the last PLANNER_RESPONSE
+  const hugeId = otherId;
+  const hugeFile = transcriptPath(hugeId, brainDir);
+  fs.mkdirSync(path.dirname(hugeFile), { recursive: true });
+  fs.writeFileSync(hugeFile, targetLine + filler.repeat(160), 'utf8');
+  const retried = await tc.sample(hugeId);
+  assert.equal(retried.context.usedTokens, 477000);
+
+  assert.equal(inferReferenceMaxTokens('gemini-4-neon-xhigh', 600000), 1000000);
+  assert.equal(inferReferenceMaxTokens('gemini-2.5-pro', 10000), 1000000);
+  assert.equal(inferReferenceMaxTokens('claude-sonnet-4', 10000), 200000);
+  assert.equal(inferReferenceMaxTokens('claude-opus-4-6-1m', 10000), 1000000);
+  assert.equal(inferReferenceMaxTokens('unknown-model', 10000), null);
+});
+
+test('ContextMonitor uses transcriptFallback only on CSRF_TOKEN_REDACTED and respects reset()', async () => {
+  let fallbackCalls = 0;
+  const fallbackSample = {
+    conversationId: id,
+    state: 'live',
+    source: 'transcript',
+    sampledAt: Date.now(),
+    context: { usedTokens: 12000, maxTokens: 512000, maxTokensEstimated: true, usedFraction: 12000 / 512000, cacheReadTokens: 8000, outputTokens: 100, model: '', endpointModel: 'gemini-4-neon-xhigh' },
+    speed: null
+  };
+  let mode = 'generic';
+  const client = {
+    discover: async () => {
+      if (mode === 'redacted') throw Object.assign(new Error('redacted'), { code: 'CSRF_TOKEN_REDACTED' });
+      throw new Error('generic failure');
+    },
+    call: async () => ({}),
+    metadata: async () => [],
+    reset() {}
+  };
+  const monitor = new ContextMonitor(client, {
+    transcriptFallback: {
+      sample: async () => { fallbackCalls++; return fallbackSample; },
+      reset() {}
+    }
+  });
+  assert.equal((await monitor.sample(id)).state, 'unavailable');
+  assert.equal(fallbackCalls, 0);
+
+  mode = 'redacted';
+  const live = await monitor.sample(id);
+  assert.equal(live.state, 'live');
+  assert.equal(live.source, 'transcript');
+  assert.equal(fallbackCalls, 1);
+
+  monitor.transcriptFallback = {
+    sample: async () => { monitor.reset(); return fallbackSample; },
+    reset() {}
+  };
+  assert.equal((await monitor.sample(id)).state, 'unavailable');
 });

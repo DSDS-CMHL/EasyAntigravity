@@ -113,12 +113,17 @@ async function discoverProcesses({ platform = process.platform, execute = run, u
   }));
 }
 
+function csrfRedactedError() {
+  return Object.assign(new Error('AG 2.34+ 已隐藏命令行令牌'), { code: 'CSRF_TOKEN_REDACTED' });
+}
+
 function serverFromDiscovery(log, rows) {
   if (rows.length !== 1) throw new Error(rows.length ? '多个 AG 后台，暂不采集' : '等待 AG 本地服务');
   const row = rows[0];
   const port = [...log.matchAll(/listening on random port at (\d+) for HTTP(?:\s|$)/g)]
     .reverse().map(match => Number(match[1])).find(value => row.ports.has(value));
   const csrf = row.command?.match(/--csrf_token(?:=|\s+)"?([^\s"]+)/)?.[1];
+  if (!csrf && typeof row.command === 'string' && row.command.trim()) throw csrfRedactedError();
   if (!port || !csrf) throw new Error('当前 AG 本地接口暂不可用');
   return { pid: row.pid, port, csrf };
 }

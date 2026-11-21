@@ -177,3 +177,59 @@ test('endpoint model does not leak across a model switch when new endpoint is pe
   assert.equal(f.shadow.getElementById('endpoint').textContent, '—');
   f.win.__easyagContext.dispose();
 });
+
+test('transcript mode renders estimated capacity, cache details, and host source note', () => {
+  const f = fixture(); f.install();
+  f.win.__easyagContext.receive(f.sent[0].requestId, {
+    conversationId: id,
+    state: 'live',
+    source: 'transcript',
+    sampledAt: Date.now(),
+    context: {
+      usedTokens: 256000,
+      maxTokens: 512000,
+      maxTokensEstimated: true,
+      usedFraction: 0.5,
+      cacheReadTokens: 200000,
+      outputTokens: 300,
+      model: '',
+      endpointModel: 'gemini-4-neon-xhigh'
+    },
+    speed: null
+  });
+  assert.equal(f.shadow.getElementById('context-value').textContent, '50');
+  assert.equal(f.shadow.getElementById('context-value').style.fontSize, '');
+  assert.match(f.shadow.getElementById('usage').textContent, /256K \/ ~512K tokens（参考上限） · 缓存 200K/);
+  assert.equal(f.shadow.getElementById('endpoint').textContent, 'gemini-4-neon-xhigh');
+  assert.match(f.shadow.getElementById('speedNote').textContent, /本地只读对话记录/);
+  assert.match(f.shadow.getElementById('updated').textContent, /transcript\.jsonl/);
+  f.win.__easyagContext.dispose();
+});
+
+test('transcript mode renders compact token count when reference capacity is unknown', () => {
+  const f = fixture(); f.install();
+  f.win.__easyagContext.receive(f.sent[0].requestId, {
+    conversationId: id,
+    state: 'live',
+    source: 'transcript',
+    sampledAt: Date.now(),
+    context: {
+      usedTokens: 477123,
+      maxTokens: null,
+      maxTokensEstimated: false,
+      usedFraction: null,
+      cacheReadTokens: 400000,
+      outputTokens: 350,
+      model: '',
+      endpointModel: 'custom-model'
+    },
+    speed: null
+  });
+  const valueNode = f.shadow.getElementById('context-value');
+  assert.equal(valueNode.textContent, '477.1K');
+  assert.equal(valueNode.style.fontSize, '5.5px');
+  assert.equal(f.shadow.getElementById('context-fill').style.strokeDashoffset, '62.832');
+  assert.match(f.shadow.getElementById('usage').textContent, /477\.1K \/ 容量未知 tokens · 缓存 400K/);
+  assert.match(f.shadow.getElementById('trigger').attrs['aria-label'], /477\.1K/);
+  f.win.__easyagContext.dispose();
+});

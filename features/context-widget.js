@@ -69,33 +69,60 @@ function installContextWidget(win, doc, enabled, report, readConversationId) {
   function render() {
     if (!shadow) return;
     const context = data?.context, speed = data?.speed;
+    const fromTranscript = data?.source === 'transcript';
     const percentage = typeof context?.usedFraction === 'number' ? Math.round(context.usedFraction * 100) : null;
-    shadow.getElementById('context-value').textContent = percentage !== null ? String(Math.min(999, percentage)) + (percentage > 999 ? '+' : '') : '—';
-    shadow.getElementById('context-fill').style.strokeDashoffset = String(62.832 * (1 - Math.max(0, Math.min(1, context?.usedFraction ?? 0))));
+    const valueNode = shadow.getElementById('context-value');
+    const hasTranscriptTokens = percentage === null && fromTranscript && typeof context?.usedTokens === 'number';
+    if (percentage !== null) {
+      valueNode.textContent = String(Math.min(999, percentage)) + (percentage > 999 ? '+' : '');
+      valueNode.style.fontSize = '';
+    } else if (hasTranscriptTokens) {
+      const text = compact(context.usedTokens);
+      valueNode.textContent = text;
+      valueNode.style.fontSize = text.length >= 4 ? '5.5px' : '';
+    } else {
+      valueNode.textContent = '—';
+      valueNode.style.fontSize = '';
+    }
+    shadow.getElementById('context-fill').style.strokeDashoffset = percentage !== null
+      ? String(62.832 * (1 - Math.max(0, Math.min(1, context.usedFraction)))) : '62.832';
     const resolvedEndpoint = context?.endpointModel
       || ((!context?.model || !speed?.model || context.model === speed.model) ? speed?.endpointModel : '')
       || '';
+    const cacheSuffix = fromTranscript && typeof context?.cacheReadTokens === 'number' && context.cacheReadTokens > 0
+      ? ` · 缓存 ${compact(context.cacheReadTokens)}` : '';
     button.setAttribute('aria-label', percentage !== null
-      ? `上下文估算 ${percentage}%${resolvedEndpoint ? '，底层模型 ' + resolvedEndpoint : ''}，点击查看详情`
-      : '上下文估算暂不可用，点击查看详情');
+      ? `上下文${context?.maxTokensEstimated ? '参考' : '估算'} ${percentage}%${resolvedEndpoint ? '，底层模型 ' + resolvedEndpoint : ''}，点击查看详情`
+      : hasTranscriptTokens
+        ? `上下文已用 ${compact(context.usedTokens)} tokens${resolvedEndpoint ? '，底层模型 ' + resolvedEndpoint : ''}，点击查看详情`
+        : '上下文估算暂不可用，点击查看详情');
     button.dataset.tone = percentage >= 90 ? 'high' : percentage >= 75 ? 'medium' : 'normal';
     button.title = percentage !== null
-      ? `EasyAG 上下文估算 ${percentage}%${resolvedEndpoint ? ' · ' + resolvedEndpoint : ''} · 点击查看详情`
-      : 'EasyAG 上下文估算暂不可用 · 点击查看详情';
+      ? `EasyAG 上下文${context?.maxTokensEstimated ? '参考' : '估算'} ${percentage}%${resolvedEndpoint ? ' · ' + resolvedEndpoint : ''} · 点击查看详情`
+      : hasTranscriptTokens
+        ? `EasyAG 上下文已用 ${compact(context.usedTokens)} tokens${resolvedEndpoint ? ' · ' + resolvedEndpoint : ''} · 点击查看详情`
+        : 'EasyAG 上下文估算暂不可用 · 点击查看详情';
     shadow.getElementById('usage').textContent = context
-      ? `${compact(context.usedTokens)} / ${context.maxTokens === null ? '容量未知' : compact(context.maxTokens)} tokens` : '暂不可用';
+      ? context.maxTokens === null
+        ? `${compact(context.usedTokens)} / 容量未知 tokens${cacheSuffix}`
+        : `${compact(context.usedTokens)} / ${context.maxTokensEstimated ? '~' : ''}${compact(context.maxTokens)} tokens${context.maxTokensEstimated ? '（参考上限）' : ''}${cacheSuffix}`
+      : '暂不可用';
     const domModel = typeof composer?.anchor?.textContent === 'string' ? composer.anchor.textContent.replace(/\s+/g, ' ').trim().slice(0, 80) : '';
-    const resolvedModel = context?.model || speed?.model || domModel || '—';
+    const resolvedModel = context?.model || speed?.model || domModel || resolvedEndpoint || '—';
     shadow.getElementById('model').textContent = resolvedModel;
     const endpointNode = shadow.getElementById('endpoint');
     if (endpointNode) endpointNode.textContent = resolvedEndpoint || '—';
-    shadow.getElementById('speed').textContent = speed ? `${speed.tokensPerSecond.toFixed(1)} tok/s` : '等待有效请求';
+    shadow.getElementById('speed').textContent = speed ? `${speed.tokensPerSecond.toFixed(1)} tok/s`
+      : fromTranscript ? 'AG 2.34+ 对话记录模式暂不统计' : '等待有效请求';
     shadow.getElementById('ttft').textContent = speed?.ttftSeconds !== null && speed?.ttftSeconds !== undefined ? `${speed.ttftSeconds.toFixed(2)} 秒` : '—';
-    const noteModel = speed?.model || context?.model || domModel;
-    shadow.getElementById('speedNote').textContent = !speed ? '速度来自请求完成后的元数据，不是瞬时速度。'
+    const noteModel = speed?.model || context?.model || domModel || resolvedEndpoint;
+    shadow.getElementById('speedNote').textContent = !speed
+      ? (fromTranscript
+        ? `已从本地只读对话记录恢复 token 统计${context?.maxTokensEstimated ? '；容量为参考上限估算' : '；当前模型容量未知'}。`
+        : '速度来自请求完成后的元数据，不是瞬时速度。')
       : `${speed.basis === 'response' ? '按可见输出计算' : '输出字段不全，按总输出计算'}${speed.shortSample ? '；短样本波动较大' : ''}。${noteModel ? '采样模型：' + noteModel : ''}`;
     shadow.getElementById('updated').textContent = data?.state === 'live'
-      ? `采集于 ${new Date(data.sampledAt).toLocaleTimeString()}；上下文为最近请求开始时的宿主估算。`
+      ? `采集于 ${new Date(data.sampledAt).toLocaleTimeString()}；${fromTranscript ? '数据来自本地只读 transcript.jsonl（最近已生成步骤）。' : '上下文为最近请求开始时的宿主估算。'}`
       : pending ? '正在读取本地统计…' : '当前统计不可用，将自动重试；不影响其他增强功能。';
     positionCard();
   }
