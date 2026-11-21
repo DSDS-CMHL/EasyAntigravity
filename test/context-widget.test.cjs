@@ -199,8 +199,9 @@ test('transcript mode renders estimated capacity, cache details, and host source
   });
   assert.equal(f.shadow.getElementById('context-value').textContent, '50');
   assert.equal(f.shadow.getElementById('context-value').style.fontSize, '');
-  assert.match(f.shadow.getElementById('usage').textContent, /256K \/ ~512K tokens（参考上限） · 缓存 200K/);
+  assert.match(f.shadow.getElementById('usage').textContent, /256K \/ ~512K tokens（参考） · 缓存 200K/);
   assert.equal(f.shadow.getElementById('endpoint').textContent, 'gemini-4-neon-xhigh');
+  assert.equal(f.shadow.getElementById('speed').textContent, '暂不支持');
   assert.match(f.shadow.getElementById('speedNote').textContent, /本地只读对话记录/);
   assert.match(f.shadow.getElementById('updated').textContent, /transcript\.jsonl/);
   f.win.__easyagContext.dispose();
@@ -231,5 +232,40 @@ test('transcript mode renders compact token count when reference capacity is unk
   assert.equal(f.shadow.getElementById('context-fill').style.strokeDashoffset, '62.832');
   assert.match(f.shadow.getElementById('usage').textContent, /477\.1K \/ 容量未知 tokens · 缓存 400K/);
   assert.match(f.shadow.getElementById('trigger').attrs['aria-label'], /477\.1K/);
+  f.win.__easyagContext.dispose();
+});
+
+test('conversation-db mode renders full context, speed, TTFT, and nowrap dt layout', () => {
+  const f = fixture(); f.install();
+  f.win.__easyagContext.receive(f.sent[0].requestId, {
+    conversationId: id,
+    state: 'live',
+    source: 'conversation-db',
+    sampledAt: Date.now(),
+    context: {
+      usedTokens: 158200,
+      maxTokens: 512000,
+      usedFraction: 158200 / 512000,
+      model: 'Gemini 4 Neon (XHigh)',
+      endpointModel: 'gemini-4-neon'
+    },
+    speed: {
+      tokensPerSecond: 190.5,
+      ttftSeconds: 38.81,
+      basis: 'response',
+      shortSample: false,
+      model: 'Gemini 4 Neon (XHigh)',
+      endpointModel: 'gemini-4-neon'
+    }
+  });
+  assert.equal(f.shadow.getElementById('context-value').textContent, '31');
+  assert.equal(f.shadow.getElementById('usage').textContent, '158.2K / 512K tokens');
+  assert.equal(f.shadow.getElementById('model').textContent, 'Gemini 4 Neon (XHigh)');
+  assert.equal(f.shadow.getElementById('endpoint').textContent, 'gemini-4-neon');
+  assert.equal(f.shadow.getElementById('speed').textContent, '190.5 tok/s');
+  assert.equal(f.shadow.getElementById('ttft').textContent, '38.81 秒');
+  assert.match(f.shadow.getElementById('speedNote').textContent, /按可见输出计算/);
+  assert.match(f.shadow.getElementById('updated').textContent, /本地只读对话数据库/);
+  assert.match(f.shadow.children[0].children[0].textContent, /dt\{opacity:\.7;white-space:nowrap;flex:none\}/);
   f.win.__easyagContext.dispose();
 });

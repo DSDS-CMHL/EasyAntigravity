@@ -13,6 +13,7 @@ const { createHost } = require('./host');
 const { createApi } = require('./api');
 const { LanguageService } = require('../adapters/desktop/language-service');
 const { ContextMonitor } = require('../features/context-monitor');
+const { ConversationDbContext } = require('../features/conversation-db-context');
 const { TranscriptContext } = require('../features/transcript-context');
 
 function createApplication({ rootDir, dataDir, native = false, testMode = false, fetchBytes, onClose = () => {} }) {
@@ -24,7 +25,7 @@ function createApplication({ rootDir, dataDir, native = false, testMode = false,
   const host = createHost({ native, testMode, events });
   const contextMonitor = new ContextMonitor(
     new LanguageService({ profile: desktop.profile }),
-    { transcriptFallback: new TranscriptContext() }
+    { transcriptFallback: new ConversationDbContext({ fallback: new TranscriptContext() }) }
   );
   let session;
   let lastStatus = '';

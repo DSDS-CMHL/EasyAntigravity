@@ -6,6 +6,7 @@ const os = require('node:os');
 const path = require('node:path');
 const { once } = require('node:events');
 const { ContextMonitor, summarizeMetadata, resolveEndpointModel, seconds } = require('../features/context-monitor');
+const { ConversationDbContext, conversationDbPath, decodeGenMetadata } = require('../features/conversation-db-context');
 const { TranscriptContext, transcriptPath, inferReferenceMaxTokens } = require('../features/transcript-context');
 const { LanguageService } = require('../adapters/desktop/language-service');
 const { serverFromDiscovery, parseNetstat, parsePs, parseLsof } = require('../adapters/desktop/language-service-discovery');
@@ -348,4 +349,103 @@ test('ContextMonitor uses transcriptFallback only on CSRF_TOKEN_REDACTED and res
     reset() {}
   };
   assert.equal((await monitor.sample(id)).state, 'unavailable');
+});
+
+test('ConversationDbContext restores exact context, speed, TTFT, and model metadata without reading prompt text', async t => {
+  const { DatabaseSync } = require('node:sqlite');
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'easyag-convdb-'));
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  assert.equal(conversationDbPath('../escape', dir), null);
+
+  const encodeVarint = n => {
+    const out = [];
+    let v = BigInt(n);
+    while (v >= 0x80n) { out.push(Number((v & 0x7fn) | 0x80n)); v >>= 7n; }
+    out.push(Number(v));
+    return Buffer.from(out);
+  };
+  const pbVarint = (field, val) => Buffer.concat([encodeVarint((field << 3) | 0), encodeVarint(val)]);
+  const pbBytes = (field, data) => {
+    const buf = typeof data === 'string' ? Buffer.from(data, 'utf8') : data;
+    return Buffer.concat([encodeVarint((field << 3) | 2), encodeVarint(buf.length), buf]);
+  };
+  const makeGenRow = ({ execId, msgId, used, max, out, think, respOut, durSec, durNs, ttftSec, ttftNs, respModel, display }) => {
+    const usage = Buffer.concat([pbVarint(3, out), pbBytes(7, msgId), pbVarint(9, think), pbVarint(10, respOut)]);
+    const cwm = Buffer.concat([pbVarint(1, used), pbVarint(4, max)]);
+    const chat = Buffer.concat([
+      pbBytes(1, 'secret prompt text'),
+      pbBytes(2, 'secret conversation chunk'),
+      pbBytes(4, usage),
+      pbBytes(9, pbBytes(10, cwm)),
+      pbBytes(11, Buffer.concat([pbVarint(1, durSec), pbVarint(2, durNs)])),
+      pbBytes(12, Buffer.concat([pbVarint(1, ttftSec), pbVarint(2, ttftNs)])),
+      pbBytes(19, respModel),
+      pbBytes(21, display)
+    ]);
+    return Buffer.concat([pbBytes(4, execId), pbBytes(1, chat)]);
+  };
+
+  assert.deepEqual(decodeGenMetadata(Buffer.from([0x0b, 0xff])), {});
+
+  const dbFile = conversationDbPath(id, dir);
+  const db = new DatabaseSync(dbFile);
+  db.exec('CREATE TABLE gen_metadata (idx INTEGER PRIMARY KEY, data BLOB, size INTEGER NOT NULL DEFAULT 0)');
+  const row1 = makeGenRow({
+    execId: 'exec-1', msgId: 'bot-1', used: 158200, max: 512000,
+    out: 2257, think: 967, respOut: 1290, durSec: 5, durNs: 960000000, ttftSec: 15, ttftNs: 380000000,
+    respModel: 'gemini-4-neon', display: 'Gemini 4 Neon (XHigh)'
+  });
+  db.prepare('INSERT INTO gen_metadata (idx, data, size) VALUES (?, ?, ?)').run(1, row1, row1.length);
+  db.prepare('INSERT INTO gen_metadata (idx, data, size) VALUES (?, ?, ?)').run(2, Buffer.from([0x0b, 0x0c]), 2);
+  db.close();
+
+  let opened = 0;
+  class SpyDatabase extends DatabaseSync {
+    constructor(...args) { opened++; super(...args); }
+  }
+  let fallbackCalls = 0;
+  const ctx = new ConversationDbContext({
+    conversationsDir: dir,
+    database: SpyDatabase,
+    fallback: { sample: async () => { fallbackCalls++; return { state: 'live', source: 'transcript' }; }, reset() {} }
+  });
+
+  const first = await ctx.sample(id);
+  assert.equal(opened, 1);
+  assert.equal(fallbackCalls, 0);
+  assert.equal(first.state, 'live');
+  assert.equal(first.source, 'conversation-db');
+  assert.equal(first.context.usedTokens, 158200);
+  assert.equal(first.context.maxTokens, 512000);
+  assert.equal(first.context.usedFraction, 158200 / 512000);
+  assert.equal(first.context.model, 'Gemini 4 Neon (XHigh)');
+  assert.equal(first.context.endpointModel, 'gemini-4-neon');
+  assert.ok(Math.abs(first.speed.tokensPerSecond - (1290 / 5.96)) < 1e-6);
+  assert.ok(Math.abs(first.speed.ttftSeconds - 15.38) < 1e-6);
+  assert.equal(first.speed.basis, 'response');
+  assert.doesNotMatch(JSON.stringify(first), /secret prompt text|secret conversation chunk|exec-1|bot-1/);
+
+  const second = await ctx.sample(id);
+  assert.equal(opened, 1, 'Unchanged .db/.db-wal should serve from LRU cache without reopening SQLite');
+  assert.equal(second.context.usedTokens, 158200);
+
+  // Appending a new gen_metadata row must invalidate stat cache
+  const db2 = new DatabaseSync(dbFile);
+  const row3 = makeGenRow({
+    execId: 'exec-2', msgId: 'bot-2', used: 200000, max: 512000,
+    out: 500, think: 100, respOut: 400, durSec: 2, durNs: 0, ttftSec: 1, ttftNs: 250000000,
+    respModel: 'gemini-4-neon', display: 'Gemini 4 Neon (XHigh)'
+  });
+  db2.prepare('INSERT INTO gen_metadata (idx, data, size) VALUES (?, ?, ?)').run(3, row3, row3.length);
+  db2.close();
+  const third = await ctx.sample(id);
+  assert.equal(opened, 2);
+  assert.equal(third.context.usedTokens, 200000);
+  assert.equal(third.speed.tokensPerSecond, 200);
+  assert.equal(third.speed.ttftSeconds, 1.25);
+
+  // Missing .db falls back gracefully to TranscriptContext fallback
+  const missed = await ctx.sample(otherId);
+  assert.equal(fallbackCalls, 1);
+  assert.equal(missed.source, 'transcript');
 });
