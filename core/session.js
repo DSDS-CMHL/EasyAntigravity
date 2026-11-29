@@ -53,7 +53,15 @@ class Session {
       if (target.profile && this.cdp) this.cdp.profile = target.profile;
       if (this.cdp) this.cdp.target = target.id;
       this.change('launching');
-      const launch = buildProxyLaunch(settings.port, this.cdp.port, process.env, settings.enableProxy);
+      const portInfo = target.capabilities?.cdp !== false && this.cdp?.preparePort
+        ? await this.cdp.preparePort()
+        : { port: this.cdp.port, fallbackFrom: null, occupier: '', exhausted: false };
+      if (portInfo.fallbackFrom) {
+        this.events.log('SYSTEM', `CDP 端口 ${portInfo.fallbackFrom} 已被占用（${portInfo.occupier}），已自动切换至 ${portInfo.port}`, 'tag-warn');
+      } else if (portInfo.exhausted) {
+        this.events.log('SYSTEM', `CDP 端口 ${portInfo.port}-${portInfo.maxPort} 均被占用，汉化与上下文监控可能不可用`, 'tag-alert');
+      }
+      const launch = buildProxyLaunch(settings.port, portInfo.port, process.env, settings.enableProxy);
       const child = this.spawnProcess(target.appExe, launch.args, {
         env: launch.env, detached: false, stdio: 'ignore', windowsHide: false
       });
@@ -85,8 +93,12 @@ class Session {
       this.child = null;
       this.activeTarget = null;
       if (!this.closed) this.change('error');
-      this.events.log('SYSTEM', error.message, 'tag-alert');
-      return { ok: false, error: error.message, code: error.code || 'LAUNCH_FAILED' };
+      const code = ['ENOENT', 'EISDIR', 'ENOTDIR'].includes(error.code) ? 'TARGET_NOT_FOUND' : (error.code || 'LAUNCH_FAILED');
+      const message = code === 'TARGET_NOT_FOUND' && !error.message.includes('未找到')
+        ? `无法启动，请检查可执行文件路径: ${error.path || error.message}`
+        : error.message;
+      this.events.log('SYSTEM', message, 'tag-alert');
+      return { ok: false, error: message, code };
     }
   }
 

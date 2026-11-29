@@ -1,4 +1,3 @@
-const fs = require('node:fs');
 const path = require('node:path');
 const os = require('node:os');
 const { stopTarget, canonicalTarget } = require('./process-control');
@@ -22,10 +21,9 @@ function createDesktopAdapter(testMode = false) {
     resolveTarget: (target = 'auto', settings = {}) => resolveTarget(target, settings),
     detectRunningTarget: testMode ? async () => null : ((pref = 'auto', settings = {}) => detectRunningTarget(pref, settings)),
     locate(target = 'hub', settings = {}) {
-      const resolved = target === 'ide'
+      return target === 'ide'
         ? discoverIde(settings.customIdePath)
         : (target === 'auto' ? resolveTarget('auto', settings) : discoverStandalone(settings.customHubPath));
-      return { ...resolved, exists: fs.existsSync(resolved.appExe) };
     },
     running: testMode ? async () => false : desktopRunning,
     stop: testMode ? async () => ({ ok: true }) : (target, options) => stopTarget(canonicalTarget(target), options)

@@ -239,6 +239,15 @@ body {
   box-shadow: 0 0 8px var(--green);
   animation: pulse 2s infinite;
 }
+.status-capsule.error {
+  color: var(--red);
+  background: rgba(225, 29, 72, 0.12);
+  border-color: rgba(225, 29, 72, 0.38);
+}
+.status-capsule.error .dot {
+  background: var(--red);
+  box-shadow: 0 0 8px var(--red);
+}
 @keyframes pulse {
   0%, 100% { opacity: 1; transform: scale(1); }
   50% { opacity: 0.4; transform: scale(1.2); }
@@ -504,6 +513,31 @@ input:disabled + .slider {
   font-weight: 650;
 }
 .target-pill:disabled {
+  opacity: 0.55;
+  cursor: not-allowed;
+}
+.target-edit-btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  padding: 5px 9px;
+  border-radius: 8px;
+  font-size: 11.5px;
+  font-weight: 500;
+  background: var(--surface-subtle);
+  color: var(--text-muted);
+  border: 1px solid var(--card-border);
+  cursor: pointer;
+  transition: all 0.15s ease;
+  white-space: nowrap;
+  flex-shrink: 0;
+}
+.target-edit-btn:hover:not(:disabled) {
+  background: var(--surface-hover);
+  color: var(--text-main);
+  border-color: var(--card-border-hover);
+}
+.target-edit-btn:disabled {
   opacity: 0.55;
   cursor: not-allowed;
 }

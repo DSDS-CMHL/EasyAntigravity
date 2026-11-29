@@ -6,7 +6,7 @@
 
 <p align="center">免 TUN 代理 · 可逆界面汉化 · 上下文圆环</p>
 
-EasyAG 是 Antigravity 的轻量启动器，支持桌面版与 IDE 启动选择。当前发行版本为 **4.0.5 Lite**，完整更新内容见 [发布说明](docs/RELEASE-v4.0.5.md)。
+EasyAG 是 Antigravity 的轻量启动器，支持桌面版与 IDE 启动选择。当前发行版本为 **4.0.7 Lite**，完整更新内容见 [发布说明](docs/RELEASE-v4.0.7.md)。
 
 ## 功能
 
@@ -58,7 +58,7 @@ npm test
 npm run test:launcher:browser -- "浏览器可执行文件的完整路径"
 ```
 
-三个平台均通过 GitHub Actions 打包验证，并提供 SHA-256 校验和。4.0.5 复用已验证的原生构建，更新后台资源后在对应平台重新测试与打包。
+三个平台均通过 GitHub Actions 打包验证，并提供 SHA-256 校验和。老用户可通过应用内热更新升级，新用户可直接下载对应平台的最新完整便携包。
 
 ## 致谢
 

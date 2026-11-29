@@ -11,6 +11,54 @@ function normalizePath(value) {
   return value.startsWith('\\\\?\\') ? value.slice(4) : value;
 }
 
+function isExistingFile(filePath) {
+  try {
+    return Boolean(filePath) && fs.statSync(filePath).isFile();
+  } catch {
+    return false;
+  }
+}
+
+/**
+ * Validate that a target path points to an existing executable file.
+ * Rejects directories (preventing spawn ENOENT) and non-.exe files on Windows.
+ */
+function validateExecutablePath(rawPath, platform = process.platform) {
+  const cleaned = normalizePath(String(rawPath || '').trim().replace(/^["']|["']$/g, ''));
+  if (!cleaned) return { ok: false, path: '', reason: '请输入有效的可执行文件路径' };
+  let stat;
+  try {
+    stat = fs.statSync(cleaned);
+  } catch {
+    return { ok: false, path: cleaned, reason: '指定的文件路径不存在，请检查后重试' };
+  }
+  if (stat.isDirectory()) {
+    if (platform === 'darwin' && cleaned.toLowerCase().endsWith('.app')) {
+      const resolved = resolveDarwinBundle(cleaned, path.basename(cleaned, '.app'));
+      if (isExistingFile(resolved.appExe)) return { ok: true, path: resolved.appExe, reason: '' };
+      return { ok: false, path: cleaned, reason: '指定的 .app 应用包中未找到可执行文件' };
+    }
+    return {
+      ok: false,
+      path: cleaned,
+      reason: platform === 'win32'
+        ? '指定路径是文件夹，请选择对应的 .exe 可执行文件'
+        : '指定路径是文件夹，请选择可执行文件'
+    };
+  }
+  if (!stat.isFile()) {
+    return { ok: false, path: cleaned, reason: '指定路径不是有效的文件，请检查后重试' };
+  }
+  if (platform === 'win32' && path.extname(cleaned).toLowerCase() !== '.exe') {
+    return { ok: false, path: cleaned, reason: '请选择 .exe 格式的可执行文件' };
+  }
+  return { ok: true, path: cleaned, reason: '' };
+}
+
+function isExistingExecutable(filePath, platform = process.platform) {
+  return validateExecutablePath(filePath, platform).ok;
+}
+
 function findFromRegistry(name) {
   if (process.platform !== 'win32') return null;
   const roots = [
@@ -31,12 +79,12 @@ function findFromRegistry(name) {
         let candidate = match[1].trim().replace(/^["']|["']$/g, '').replace(/,\d+$/, '');
         // If searching for Standalone Antigravity, avoid matching Antigravity IDE
         if (name === 'Antigravity' && /Antigravity\s+IDE/i.test(candidate)) continue;
-        if (candidate.toLowerCase().endsWith('.exe') && fs.existsSync(candidate)) {
+        if (candidate.toLowerCase().endsWith('.exe') && isExistingExecutable(candidate, 'win32')) {
           return candidate;
         }
         const exeName = name.endsWith('.exe') ? name : name + '.exe';
         const candidateExe = path.join(candidate, exeName);
-        if (fs.existsSync(candidateExe)) {
+        if (isExistingExecutable(candidateExe, 'win32')) {
           return candidateExe;
         }
       }
@@ -61,16 +109,17 @@ function discoverStandalone(customPath = '') {
     : path.join(process.env.APPDATA || path.join(os.homedir(), '.config'), 'Antigravity');
   const explicit = normalizePath(customPath || process.env.EASYAG_AG_EXE);
   if (explicit) {
-    const exists = fs.existsSync(explicit);
+    const check = validateExecutablePath(explicit);
+    const appExe = check.ok ? check.path : explicit;
     return {
       id: 'hub',
       name: 'Antigravity',
       label: '桌面版',
       fullName: 'Antigravity (桌面版)',
-      appDir: path.dirname(explicit),
-      appExe: explicit,
+      appDir: path.dirname(appExe),
+      appExe,
       appName: 'Antigravity',
-      exists,
+      exists: check.ok,
       isCustom: Boolean(customPath),
       profile,
       capabilities: { cdp: true, metrics: true }
@@ -88,7 +137,7 @@ function discoverStandalone(customPath = '') {
       appDir: resolved.appDir,
       appExe: resolved.appExe,
       appName: 'Antigravity',
-      exists: fs.existsSync(resolved.appExe),
+      exists: isExistingExecutable(resolved.appExe),
       isCustom: false,
       profile,
       capabilities: { cdp: true, metrics: true }
@@ -99,7 +148,7 @@ function discoverStandalone(customPath = '') {
     const local = path.join(process.env.LOCALAPPDATA || '', 'Programs/antigravity/Antigravity.exe');
     const progFiles = path.join(process.env.ProgramFiles || 'C:\\Program Files', 'antigravity/Antigravity.exe');
     const candidates = [fromReg, local, progFiles].filter(Boolean);
-    const appExe = candidates.find(cand => fs.existsSync(cand)) || local;
+    const appExe = candidates.find(cand => isExistingExecutable(cand, 'win32')) || local;
     return {
       id: 'hub',
       name: 'Antigravity',
@@ -108,7 +157,7 @@ function discoverStandalone(customPath = '') {
       appDir: path.dirname(appExe),
       appExe,
       appName: 'Antigravity',
-      exists: fs.existsSync(appExe),
+      exists: isExistingExecutable(appExe, 'win32'),
       isCustom: false,
       profile,
       capabilities: { cdp: true, metrics: true }
@@ -123,7 +172,7 @@ function discoverStandalone(customPath = '') {
     appDir: path.dirname(appExe),
     appExe,
     appName: 'Antigravity',
-    exists: fs.existsSync(appExe),
+    exists: isExistingExecutable(appExe),
     isCustom: false,
     profile,
     capabilities: { cdp: true, metrics: true }
@@ -136,16 +185,17 @@ function discoverIde(customPath = '') {
     : path.join(process.env.APPDATA || path.join(os.homedir(), '.config'), 'Antigravity IDE');
   const explicit = normalizePath(customPath || process.env.EASYAG_IDE_EXE);
   if (explicit) {
-    const exists = fs.existsSync(explicit);
+    const check = validateExecutablePath(explicit);
+    const appExe = check.ok ? check.path : explicit;
     return {
       id: 'ide',
       name: 'Antigravity IDE',
       label: 'IDE 版',
       fullName: 'Antigravity IDE (编辑器版)',
-      appDir: path.dirname(explicit),
-      appExe: explicit,
+      appDir: path.dirname(appExe),
+      appExe,
       appName: 'Antigravity IDE',
-      exists,
+      exists: check.ok,
       isCustom: Boolean(customPath),
       profile,
       capabilities: { cdp: true, metrics: true, i18n: false }
@@ -163,7 +213,7 @@ function discoverIde(customPath = '') {
       appDir: resolved.appDir,
       appExe: resolved.appExe,
       appName: 'Antigravity IDE',
-      exists: fs.existsSync(resolved.appExe),
+      exists: isExistingExecutable(resolved.appExe),
       isCustom: false,
       profile,
       capabilities: { cdp: true, metrics: true, i18n: false }
@@ -174,7 +224,7 @@ function discoverIde(customPath = '') {
     const local = path.join(process.env.LOCALAPPDATA || '', 'Programs/Antigravity IDE/Antigravity IDE.exe');
     const progFiles = path.join(process.env.ProgramFiles || 'C:\\Program Files', 'Antigravity IDE/Antigravity IDE.exe');
     const candidates = [fromReg, local, progFiles].filter(Boolean);
-    const appExe = candidates.find(cand => fs.existsSync(cand)) || local;
+    const appExe = candidates.find(cand => isExistingExecutable(cand, 'win32')) || local;
     return {
       id: 'ide',
       name: 'Antigravity IDE',
@@ -183,7 +233,7 @@ function discoverIde(customPath = '') {
       appDir: path.dirname(appExe),
       appExe,
       appName: 'Antigravity IDE',
-      exists: fs.existsSync(appExe),
+      exists: isExistingExecutable(appExe, 'win32'),
       isCustom: false,
       profile,
       capabilities: { cdp: true, metrics: true, i18n: false }
@@ -198,7 +248,7 @@ function discoverIde(customPath = '') {
     appDir: path.dirname(appExe),
     appExe,
     appName: 'Antigravity IDE',
-    exists: fs.existsSync(appExe),
+    exists: isExistingExecutable(appExe),
     isCustom: false,
     profile,
     capabilities: { cdp: true, metrics: true, i18n: false }
@@ -258,6 +308,8 @@ async function detectRunningTarget(preferred = 'auto', settings = {}) {
 
 module.exports = {
   normalizePath,
+  validateExecutablePath,
+  isExistingExecutable,
   discoverStandalone,
   discoverIde,
   discoverDesktop,

@@ -1,8 +1,12 @@
 const test = require('node:test');
 const assert = require('node:assert/strict');
+const fs = require('node:fs');
+const http = require('node:http');
+const os = require('node:os');
+const path = require('node:path');
 const { once } = require('node:events');
 const WebSocket = require('ws');
-const { CdpHub, validTarget } = require('../adapters/desktop/cdp');
+const { CdpHub, validTarget, findAvailableCdpPort } = require('../adapters/desktop/cdp');
 
 test('Target discovery accepts local pages only and checks the debugger endpoint', () => {
   const local = { type: 'page', url: 'http://localhost:4000/chat', webSocketDebuggerUrl: 'ws://127.0.0.1:9333/devtools/page/1' };
@@ -73,4 +77,84 @@ test('CDP attaches, serves context-metrics in main-frame, reconnects and removes
   assert.equal(hub.status.cdpSockets, 0);
   assert.ok(calls.some(call => call.method === 'Page.removeScriptToEvaluateOnNewDocument' && call.params.identifier === 'owned-2'));
   assert.ok(calls.some(call => call.method === 'Runtime.removeBinding' && call.params.name === hub.binding));
+});
+
+test('findAvailableCdpPort skips occupied Chromium port and reports occupier browser', async t => {
+  const occupier = http.createServer((req, res) => {
+    res.setHeader('Content-Type', 'application/json');
+    if (req.url === '/json/version') {
+      res.end(JSON.stringify({ Browser: 'Edg/158.0.4370.33', 'User-Agent': 'Mozilla/5.0 Edg/158.0.4370.33' }));
+      return;
+    }
+    res.end('[]');
+  });
+  occupier.listen(0, '127.0.0.1');
+  await once(occupier, 'listening');
+  t.after(() => { occupier.closeAllConnections(); return new Promise(resolve => occupier.close(resolve)); });
+
+  const basePort = occupier.address().port;
+  const chosen = await findAvailableCdpPort(basePort, 4);
+  assert.equal(chosen.exhausted, false);
+  assert.equal(chosen.fallbackFrom, basePort);
+  assert.equal(chosen.occupier, 'Edg/158.0.4370.33');
+  assert.ok(chosen.port > basePort && chosen.port <= basePort + 3);
+});
+
+test('findTargets flags foreign Chromium CDP port instead of hanging on等待 AG 页面, while allowing AG splash screen', async t => {
+  let mode = 'edge';
+  const server = http.createServer((req, res) => {
+    res.setHeader('Content-Type', 'application/json');
+    if (req.url === '/json/version') {
+      res.end(JSON.stringify(mode === 'edge'
+        ? { Browser: 'Edg/158.0.4370.33', 'User-Agent': 'Mozilla/5.0 Chrome/158.0.0.0 Safari/537.36 Edg/158.0.4370.33' }
+        : { Browser: 'Chrome/152.0.7977.167', 'User-Agent': 'Mozilla/5.0 Antigravity/2.36.0 Chrome/152.0.7977.167 Electron/44.9.1 Safari/537.36' }));
+      return;
+    }
+    if (req.url === '/json/list') {
+      res.end(JSON.stringify(mode === 'edge'
+        ? [{ type: 'page', url: 'https://external.example/checkin', webSocketDebuggerUrl: `ws://127.0.0.1:${server.address().port}/page/1` }]
+        : [{ type: 'page', url: 'data:text/html,loading', webSocketDebuggerUrl: `ws://127.0.0.1:${server.address().port}/page/2` }]));
+      return;
+    }
+    res.writeHead(404).end();
+  });
+  server.listen(0, '127.0.0.1');
+  await once(server, 'listening');
+  t.after(() => { server.closeAllConnections(); return new Promise(resolve => server.close(resolve)); });
+
+  const port = server.address().port;
+  const hub = new CdpHub({ port, source: () => 'void 0' });
+  await assert.rejects(() => hub.findTargets(), /已被其他程序占用.*Edg\/158\.0\.4370\.33/);
+
+  mode = 'ag-splash';
+  const splashTargets = await hub.findTargets();
+  assert.deepEqual(splashTargets, []);
+});
+
+test('pinnedPort ignores stale DevToolsActivePort pointing to occupied port', async t => {
+  const edge = http.createServer((req, res) => {
+    res.setHeader('Content-Type', 'application/json');
+    if (req.url === '/json/version') res.end(JSON.stringify({ Browser: 'Edg/158.0.4370.33' }));
+    else res.end(JSON.stringify([{ type: 'page', url: 'https://external.example', webSocketDebuggerUrl: `ws://127.0.0.1:${edge.address().port}/p` }]));
+  });
+  const ag = http.createServer((req, res) => {
+    res.setHeader('Content-Type', 'application/json');
+    res.end(JSON.stringify([{ type: 'page', url: `http://127.0.0.1:${ag.address().port}/c/1`, webSocketDebuggerUrl: `ws://127.0.0.1:${ag.address().port}/page/ag` }]));
+  });
+  edge.listen(0, '127.0.0.1');
+  ag.listen(0, '127.0.0.1');
+  await Promise.all([once(edge, 'listening'), once(ag, 'listening')]);
+  const profile = fs.mkdtempSync(path.join(os.tmpdir(), 'easyag-cdp-profile-'));
+  t.after(() => {
+    edge.closeAllConnections(); ag.closeAllConnections();
+    fs.rmSync(profile, { recursive: true, force: true });
+    return Promise.all([new Promise(r => edge.close(r)), new Promise(r => ag.close(r))]);
+  });
+
+  fs.writeFileSync(path.join(profile, 'DevToolsActivePort'), `${edge.address().port}\n/devtools/browser/old`);
+  const hub = new CdpHub({ port: ag.address().port, profile, source: () => 'void 0' });
+  hub.pinnedPort = true;
+  const targets = await hub.findTargets();
+  assert.equal(targets.length, 1);
+  assert.ok(targets[0].webSocketDebuggerUrl.includes(`:${ag.address().port}/`));
 });

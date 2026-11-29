@@ -84,6 +84,32 @@ async function start() {
     assert.equal(status2.targetApp, 'ide');
     assert.equal(status2.activeTarget, 'ide');
 
+    const badDirRes = await fetch(app.url + '/api/set-target-path', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ target: 'hub', path: app.data })
+    });
+    assert.equal(badDirRes.status, 400, '目录路径不得作为可执行文件保存');
+    const badDirJson = await badDirRes.json();
+    assert.equal(badDirJson.ok, false);
+
+    if (process.platform === 'win32') {
+      const dummyExe = path.join(app.data, 'Antigravity.exe');
+      fs.writeFileSync(dummyExe, '');
+      const goodExeRes = await fetch(app.url + '/api/set-target-path', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ target: 'hub', path: dummyExe })
+      });
+      assert.equal(goodExeRes.status, 200);
+      const resetRes = await fetch(app.url + '/api/set-target-path', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ target: 'hub', path: '' })
+      });
+      assert.equal(resetRes.status, 200);
+    }
+
     console.log('PASS: foundation API smoke (ping/status/config/security)');
   } finally {
     try {

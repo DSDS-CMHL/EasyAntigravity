@@ -1,5 +1,5 @@
 const { spawn } = require('node:child_process');
-const fs = require('node:fs');
+const { validateExecutablePath } = require('../adapters/desktop/discovery');
 
 function browseExecutable({ title = '选择 Antigravity 可执行文件 (.exe)' } = {}) {
   if (process.platform !== 'win32') return Promise.resolve(null);
@@ -25,8 +25,8 @@ function browseExecutable({ title = '选择 Antigravity 可执行文件 (.exe)' 
     let output = '';
     child.stdout.on('data', chunk => { output += chunk; });
     child.on('close', () => {
-      const selected = output.trim();
-      resolve(selected && fs.existsSync(selected) ? selected : null);
+      const check = validateExecutablePath(output.trim());
+      resolve(check.ok ? check.path : null);
     });
     child.on('error', () => resolve(null));
   });

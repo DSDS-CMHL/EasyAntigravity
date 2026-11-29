@@ -1,6 +1,7 @@
 const http = require('node:http');
 const fs = require('node:fs');
 const path = require('node:path');
+const { validateExecutablePath } = require('../adapters/desktop/discovery');
 
 const TYPES = { '.html': 'text/html; charset=utf-8', '.css': 'text/css; charset=utf-8', '.js': 'text/javascript; charset=utf-8', '.svg': 'image/svg+xml', '.png': 'image/png', '.ico': 'image/x-icon', '.webp': 'image/webp', '.jpg': 'image/jpeg' };
 function json(response, value, status = 200) {
@@ -93,11 +94,12 @@ function createApi(app) {
           await app.configure({ [field]: '' });
           return json(response, { ok: true, path: '', settings: app.settings.get(), status: app.status() });
         }
-        if (!fs.existsSync(targetPath)) {
-          return json(response, { ok: false, error: '指定的文件路径不存在，请检查后重试' }, 400);
+        const check = validateExecutablePath(targetPath);
+        if (!check.ok) {
+          return json(response, { ok: false, error: check.reason }, 400);
         }
-        await app.configure({ [field]: targetPath });
-        return json(response, { ok: true, path: targetPath, settings: app.settings.get(), status: app.status() });
+        await app.configure({ [field]: check.path });
+        return json(response, { ok: true, path: check.path, settings: app.settings.get(), status: app.status() });
       }
       if (method === 'POST' && route === '/api/launch') {
         const result = await app.session.launch();

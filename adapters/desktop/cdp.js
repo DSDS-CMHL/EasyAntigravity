@@ -1,6 +1,7 @@
 const fs = require('node:fs');
 const path = require('node:path');
 const http = require('node:http');
+const net = require('node:net');
 const { randomUUID } = require('node:crypto');
 const WebSocket = require('ws');
 const { disposeSource } = require('./renderer');
@@ -8,7 +9,14 @@ const { GUID } = require('./language-service');
 const { currentConversationId } = require('../../features/conversation-context');
 
 const LOOPBACK = new Set(['127.0.0.1', 'localhost', '[::1]']);
-function getJson(url) {
+const CDP_FALLBACK_SPAN = 10;
+
+function parseCdpPort(value, fallback = 9333) {
+  const num = Number(value);
+  return Number.isInteger(num) && num > 0 && num <= 65535 ? num : fallback;
+}
+
+function getJson(url, timeoutMs = 2500) {
   return new Promise((resolve, reject) => {
     const request = http.get(url, response => {
       let body = '';
@@ -26,7 +34,93 @@ function getJson(url) {
       response.on('error', reject);
     });
     request.on('error', reject);
-    request.setTimeout(2500, () => request.destroy(new Error('CDP 连接超时')));
+    request.setTimeout(timeoutMs, () => request.destroy(new Error('CDP 连接超时')));
+  });
+}
+
+function canConnectLocal(port, timeoutMs = 200) {
+  return new Promise(resolve => {
+    const socket = net.createConnection({ host: '127.0.0.1', port });
+    let done = false;
+    const finish = result => {
+      if (done) return;
+      done = true;
+      socket.destroy();
+      resolve(result);
+    };
+    socket.setTimeout(timeoutMs);
+    socket.once('connect', () => finish(true));
+    socket.once('timeout', () => finish(false));
+    socket.once('error', () => finish(false));
+  });
+}
+
+function canBindLocal(port) {
+  return new Promise(resolve => {
+    const probe = net.createServer();
+    probe.once('error', () => resolve(false));
+    probe.listen({ host: '127.0.0.1', port, exclusive: true }, () => {
+      probe.close(() => resolve(true));
+    });
+  });
+}
+
+async function describePortOccupier(port) {
+  try {
+    const version = await getJson(`http://127.0.0.1:${port}/json/version`, 500);
+    if (version?.Browser) return String(version.Browser);
+  } catch { /* Occupier is not a Chromium CDP endpoint. */ }
+  return '其他本地进程';
+}
+
+async function probeCdpPort(port) {
+  if (await canConnectLocal(port)) {
+    return { free: false, occupier: await describePortOccupier(port) };
+  }
+  if (!(await canBindLocal(port))) {
+    return { free: false, occupier: '其他本地进程' };
+  }
+  return { free: true, occupier: '' };
+}
+
+async function findAvailableCdpPort(basePort = 9333, span = CDP_FALLBACK_SPAN) {
+  const start = parseCdpPort(basePort, 9333);
+  const maxPort = Math.min(65535, start + Math.max(1, span) - 1);
+  let firstOccupier = '';
+  for (let port = start; port <= maxPort; port++) {
+    const probe = await probeCdpPort(port);
+    if (probe.free) {
+      return {
+        port,
+        fallbackFrom: port === start ? null : start,
+        occupier: port === start ? '' : firstOccupier,
+        exhausted: false
+      };
+    }
+    if (port === start) firstOccupier = probe.occupier;
+  }
+  return { port: start, fallbackFrom: null, occupier: firstOccupier, exhausted: true, maxPort };
+}
+
+function isForeignBrowserVersion(version) {
+  if (!version || typeof version !== 'object') return false;
+  const browser = String(version.Browser || '');
+  const ua = String(version['User-Agent'] || '');
+  if (/\bEdg\//i.test(browser) || /\bEdg\//i.test(ua)) return true;
+  if (ua && !/\b(?:Antigravity|Electron)\b/i.test(ua)) return true;
+  return false;
+}
+
+function hasOnlyExternalPages(targets) {
+  const pages = targets.filter(t => t?.type === 'page' && typeof t.url === 'string');
+  if (!pages.length) return false;
+  return pages.every(t => {
+    try {
+      const u = new URL(t.url);
+      return ['http:', 'https:'].includes(u.protocol) && !LOOPBACK.has(u.hostname);
+    } catch {
+      return false;
+    }
   });
 }
 
@@ -105,39 +199,74 @@ class CdpConnection {
 }
 
 class CdpHub {
-  constructor({ port = 9333, profile, target = 'hub', source, onStatus = () => {}, onMetrics, onStop = () => {}, discover }) {
-    Object.assign(this, { port, profile, target, source, onStatus, onMetrics, onStop });
+  constructor({ port, profile, target = 'hub', source, onStatus = () => {}, onMetrics, onStop = () => {}, discover } = {}) {
+    const resolvedPort = parseCdpPort(port ?? process.env.EASYAG_CDP_PORT, 9333);
+    Object.assign(this, { port: resolvedPort, basePort: resolvedPort, profile, target, source, onStatus, onMetrics, onStop });
     this.binding = '__easyagReport_' + randomUUID().replaceAll('-', '');
     this.discover = discover || (() => this.findTargets());
     this.sessions = new Map();
     this.running = false;
+    this.pinnedPort = false;
     this.pendingConnections = new Set();
     this.orphanScripts = new Map();
-    this.status = { cdpTargets: 0, cdpSockets: 0, injectCount: 0, lastInjectAt: 0, cdpError: '', cdpLoopRunning: false };
+    this.status = { cdpPort: resolvedPort, cdpTargets: 0, cdpSockets: 0, injectCount: 0, lastInjectAt: 0, cdpError: '', cdpLoopRunning: false };
   }
 
-  async findTargets() {
-    let port = this.port;
-    if (this.profile) {
-      try {
-        const found = Number(fs.readFileSync(path.join(this.profile, 'DevToolsActivePort'), 'utf8').split(/\r?\n/)[0]);
-        if (Number.isInteger(found) && found > 0 && found <= 65535) port = found;
-      } catch { /* Launches with an explicit debug port do not always write this file. */ }
+  async preparePort() {
+    const result = await findAvailableCdpPort(this.basePort);
+    this.port = result.port;
+    this.pinnedPort = !result.exhausted;
+    this.status.cdpPort = result.port;
+    if (result.exhausted) {
+      this.status.cdpError = `CDP 端口 ${result.port}-${result.maxPort} 均被占用，汉化与上下文功能不可用`;
+    } else {
+      this.status.cdpError = '';
     }
-    let targets;
-    try { targets = await getJson(`http://127.0.0.1:${port}/json/list`); }
-    catch (error) {
-      if (port === this.port) throw error;
-      port = this.port;
-      targets = await getJson(`http://127.0.0.1:${port}/json/list`);
-    }
+    return result;
+  }
+
+  readActivePort() {
+    if (!this.profile) return null;
+    try {
+      const found = Number(fs.readFileSync(path.join(this.profile, 'DevToolsActivePort'), 'utf8').split(/\r?\n/)[0]);
+      return Number.isInteger(found) && found > 0 && found <= 65535 ? found : null;
+    } catch { /* Launches with an explicit debug port do not always write this file. */ }
+    return null;
+  }
+
+  async queryTargetsOnPort(port) {
+    const targets = await getJson(`http://127.0.0.1:${port}/json/list`);
     if (!Array.isArray(targets)) throw new Error('无效的 CDP 页面列表');
-    return targets.filter(target => {
+    const filtered = targets.filter(target => {
       if (!validTarget(target, port)) return false;
       const page = new URL(target.url);
       const idePage = ['vscode-file:', 'file:'].includes(page.protocol) && /\/workbench\.html$/.test(page.pathname);
       return this.target === 'ide' ? idePage : !idePage;
     });
+    if (filtered.length > 0) return filtered;
+    let version = null;
+    try { version = await getJson(`http://127.0.0.1:${port}/json/version`, 800); } catch {}
+    if (isForeignBrowserVersion(version) || hasOnlyExternalPages(targets)) {
+      const occupier = version?.Browser || `检测到 ${targets.length} 个非 AG 页面`;
+      throw new Error(`CDP 端口 ${port} 已被其他程序占用（${occupier}），汉化与上下文功能不可用`);
+    }
+    return filtered;
+  }
+
+  async findTargets() {
+    const activePort = this.readActivePort();
+    const candidates = this.pinnedPort
+      ? [this.port, ...(activePort && activePort !== this.port ? [activePort] : [])]
+      : [...(activePort && activePort !== this.port ? [activePort] : []), this.port];
+    let lastError;
+    for (const port of candidates) {
+      try {
+        return await this.queryTargetsOnPort(port);
+      } catch (error) {
+        lastError = error;
+      }
+    }
+    throw lastError;
   }
 
   event(message, connection) {
@@ -296,6 +425,7 @@ class CdpHub {
 
   async stop() {
     this.running = false;
+    this.pinnedPort = false;
     this.onStop();
     clearInterval(this.timer);
     for (const connection of this.pendingConnections) if (!connection.connected) connection.close();
@@ -307,4 +437,4 @@ class CdpHub {
   }
 }
 
-module.exports = { CdpConnection, CdpHub, validTarget, getJson };
+module.exports = { CdpConnection, CdpHub, validTarget, getJson, probeCdpPort, findAvailableCdpPort };

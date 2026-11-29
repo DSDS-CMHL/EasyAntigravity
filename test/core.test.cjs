@@ -43,6 +43,25 @@ test('Failed spawn transitions session to error and does not start CDP', async (
   assert.equal(spawn.session.phase, 'error');
 });
 
+test('Spawn ENOENT maps to TARGET_NOT_FOUND so UI can prompt for path reconfiguration', async () => {
+  const child = new EventEmitter();
+  child.pid = 123; child.exitCode = null; child.kill = () => {};
+  const session = new Session({
+    settings: { get: () => ({ port: 7890, enableI18n: true, enableContextMonitor: true }) },
+    desktop: { locate: () => ({ exists: true, appExe: 'D:\\BrokenFolder' }), running: async () => false },
+    cdp: { port: 9333, start() {}, stop: async () => {} },
+    events: { log() {}, publish() {} }, host: { hide() {} },
+    spawnProcess() {
+      process.nextTick(() => child.emit('error', Object.assign(new Error('spawn D:\\BrokenFolder ENOENT'), { code: 'ENOENT', path: 'D:\\BrokenFolder' })));
+      return child;
+    }
+  });
+  const res = await session.launch();
+  assert.equal(res.ok, false);
+  assert.equal(res.code, 'TARGET_NOT_FOUND');
+  assert.equal(session.phase, 'error');
+});
+
 test('onStart callback runs once per successful AG launch, not on duplicate launch or failure', async () => {
   const { session } = sessionFixture();
   let starts = 0;
@@ -121,6 +140,30 @@ test('Session supports selecting Antigravity IDE and handles target-specific lau
   child.emit('exit');
   await session.finishing;
   assert.equal(session.phase, 'idle');
+});
+
+test('Session uses preparePort fallback port for launch args and logs port switch notice', async () => {
+  const calls = [];
+  const logs = [];
+  const child = new EventEmitter();
+  child.pid = 789; child.exitCode = null; child.kill = () => {};
+  const session = new Session({
+    settings: { get: () => ({ port: 7890, enableProxy: true, enableI18n: true, enableContextMonitor: true }) },
+    desktop: { resolveTarget: () => ({ id: 'hub', name: 'Antigravity', exists: true, appExe: 'Antigravity.exe', capabilities: { cdp: true } }), running: async () => false },
+    cdp: {
+      port: 9333,
+      preparePort: async () => ({ port: 9334, fallbackFrom: 9333, occupier: 'Edg/158.0.4370.33', exhausted: false }),
+      start: () => calls.push('cdp'),
+      stop: async () => {}
+    },
+    events: { log(cat, msg, cls) { logs.push({ cat, msg, cls }); }, publish() {} },
+    host: { hide() {} },
+    spawnProcess(exe, args) { calls.push({ exe, args }); process.nextTick(() => child.emit('spawn')); return child; }
+  });
+  const res = await session.launch();
+  assert.equal(res.ok, true);
+  assert.ok(calls[0].args.includes('--remote-debugging-port=9334'));
+  assert.ok(logs.some(entry => entry.msg.includes('9333') && entry.msg.includes('9334') && entry.msg.includes('Edg/158.0.4370.33')));
 });
 
 test('Hotfix dictionary overlays bundled entries and tolerates corrupted hotfix files', t => {

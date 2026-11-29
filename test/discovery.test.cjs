@@ -1,7 +1,11 @@
 const test = require('node:test');
 const assert = require('node:assert/strict');
+const fs = require('node:fs');
+const os = require('node:os');
+const path = require('node:path');
 const {
   normalizePath,
+  validateExecutablePath,
   discoverStandalone,
   discoverIde,
   discoverDesktop,
@@ -74,4 +78,33 @@ test('desktopAdapter expose target-aware locate and detectRunningTarget', async 
   assert.equal(await adapter.running('hub'), false);
   assert.equal(await adapter.running('ide'), false);
   assert.equal(await adapter.detectRunningTarget(), null);
+});
+
+test('validateExecutablePath and custom discovery reject directories and non-exe files on Windows', t => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'easyag-discovery-'));
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  const txtFile = path.join(dir, 'notes.txt');
+  const exeFile = path.join(dir, 'Antigravity.exe');
+  fs.writeFileSync(txtFile, 'not exe');
+  fs.writeFileSync(exeFile, 'stub exe');
+
+  const dirResult = validateExecutablePath(dir, 'win32');
+  assert.equal(dirResult.ok, false);
+  assert.match(dirResult.reason, /文件夹/);
+
+  const txtResult = validateExecutablePath(txtFile, 'win32');
+  assert.equal(txtResult.ok, false);
+  assert.match(txtResult.reason, /\.exe/);
+
+  const exeResult = validateExecutablePath(`"${exeFile}"`, 'win32');
+  assert.equal(exeResult.ok, true);
+  assert.equal(exeResult.path, exeFile);
+
+  const hubWithDir = discoverStandalone(dir);
+  assert.equal(hubWithDir.exists, false);
+  assert.equal(hubWithDir.isCustom, true);
+
+  const ideWithDir = discoverIde(dir);
+  assert.equal(ideWithDir.exists, false);
+  assert.equal(ideWithDir.isCustom, true);
 });
