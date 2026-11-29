@@ -13,6 +13,8 @@ const { createHost } = require('./host');
 const { createApi } = require('./api');
 const { LanguageService } = require('../adapters/desktop/language-service');
 const { ContextMonitor } = require('../features/context-monitor');
+const { ConversationDbContext } = require('../features/conversation-db-context');
+const { TranscriptContext } = require('../features/transcript-context');
 
 function createApplication({ rootDir, dataDir, native = false, testMode = false, fetchBytes, onClose = () => {} }) {
   fs.mkdirSync(dataDir, { recursive: true });
@@ -21,7 +23,10 @@ function createApplication({ rootDir, dataDir, native = false, testMode = false,
   const desktop = createDesktopAdapter(testMode);
   let dictionary = loadDictionary(rootDir, dataDir);
   const host = createHost({ native, testMode, events });
-  const contextMonitor = new ContextMonitor(new LanguageService({ profile: desktop.profile }));
+  const contextMonitor = new ContextMonitor(
+    new LanguageService({ profile: desktop.profile }),
+    { transcriptFallback: new ConversationDbContext({ fallback: new TranscriptContext() }) }
+  );
   let session;
   let lastStatus = '';
   const cdp = new CdpHub({

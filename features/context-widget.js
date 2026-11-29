@@ -69,33 +69,66 @@ function installContextWidget(win, doc, enabled, report, readConversationId) {
   function render() {
     if (!shadow) return;
     const context = data?.context, speed = data?.speed;
+    const fromTranscript = data?.source === 'transcript';
+    const fromConversationDb = data?.source === 'conversation-db';
     const percentage = typeof context?.usedFraction === 'number' ? Math.round(context.usedFraction * 100) : null;
-    shadow.getElementById('context-value').textContent = percentage !== null ? String(Math.min(999, percentage)) + (percentage > 999 ? '+' : '') : '—';
-    shadow.getElementById('context-fill').style.strokeDashoffset = String(62.832 * (1 - Math.max(0, Math.min(1, context?.usedFraction ?? 0))));
+    const valueNode = shadow.getElementById('context-value');
+    const hasTranscriptTokens = percentage === null && fromTranscript && typeof context?.usedTokens === 'number';
+    if (percentage !== null) {
+      valueNode.textContent = String(Math.min(999, percentage)) + (percentage > 999 ? '+' : '');
+      valueNode.style.fontSize = '';
+    } else if (hasTranscriptTokens) {
+      const text = compact(context.usedTokens);
+      valueNode.textContent = text;
+      valueNode.style.fontSize = text.length >= 4 ? '5.5px' : '';
+    } else {
+      valueNode.textContent = '—';
+      valueNode.style.fontSize = '';
+    }
+    shadow.getElementById('context-fill').style.strokeDashoffset = percentage !== null
+      ? String(62.832 * (1 - Math.max(0, Math.min(1, context.usedFraction)))) : '62.832';
     const resolvedEndpoint = context?.endpointModel
       || ((!context?.model || !speed?.model || context.model === speed.model) ? speed?.endpointModel : '')
       || '';
+    const cacheSuffix = fromTranscript && typeof context?.cacheReadTokens === 'number' && context.cacheReadTokens > 0
+      ? ` · 缓存 ${compact(context.cacheReadTokens)}` : '';
     button.setAttribute('aria-label', percentage !== null
-      ? `上下文估算 ${percentage}%${resolvedEndpoint ? '，底层模型 ' + resolvedEndpoint : ''}，点击查看详情`
-      : '上下文估算暂不可用，点击查看详情');
+      ? `上下文${context?.maxTokensEstimated ? '参考' : '估算'} ${percentage}%${resolvedEndpoint ? '，底层模型 ' + resolvedEndpoint : ''}，点击查看详情`
+      : hasTranscriptTokens
+        ? `上下文已用 ${compact(context.usedTokens)} tokens${resolvedEndpoint ? '，底层模型 ' + resolvedEndpoint : ''}，点击查看详情`
+        : '上下文估算暂不可用，点击查看详情');
     button.dataset.tone = percentage >= 90 ? 'high' : percentage >= 75 ? 'medium' : 'normal';
     button.title = percentage !== null
-      ? `EasyAG 上下文估算 ${percentage}%${resolvedEndpoint ? ' · ' + resolvedEndpoint : ''} · 点击查看详情`
-      : 'EasyAG 上下文估算暂不可用 · 点击查看详情';
+      ? `EasyAG 上下文${context?.maxTokensEstimated ? '参考' : '估算'} ${percentage}%${resolvedEndpoint ? ' · ' + resolvedEndpoint : ''} · 点击查看详情`
+      : hasTranscriptTokens
+        ? `EasyAG 上下文已用 ${compact(context.usedTokens)} tokens${resolvedEndpoint ? ' · ' + resolvedEndpoint : ''} · 点击查看详情`
+        : 'EasyAG 上下文估算暂不可用 · 点击查看详情';
     shadow.getElementById('usage').textContent = context
-      ? `${compact(context.usedTokens)} / ${context.maxTokens === null ? '容量未知' : compact(context.maxTokens)} tokens` : '暂不可用';
+      ? context.maxTokens === null
+        ? `${compact(context.usedTokens)} / 容量未知 tokens${cacheSuffix}`
+        : `${compact(context.usedTokens)} / ${context.maxTokensEstimated ? '~' : ''}${compact(context.maxTokens)} tokens${context.maxTokensEstimated ? '（参考）' : ''}${cacheSuffix}`
+      : '暂不可用';
     const domModel = typeof composer?.anchor?.textContent === 'string' ? composer.anchor.textContent.replace(/\s+/g, ' ').trim().slice(0, 80) : '';
-    const resolvedModel = context?.model || speed?.model || domModel || '—';
+    const resolvedModel = context?.model || speed?.model || domModel || resolvedEndpoint || '—';
     shadow.getElementById('model').textContent = resolvedModel;
     const endpointNode = shadow.getElementById('endpoint');
     if (endpointNode) endpointNode.textContent = resolvedEndpoint || '—';
-    shadow.getElementById('speed').textContent = speed ? `${speed.tokensPerSecond.toFixed(1)} tok/s` : '等待有效请求';
+    shadow.getElementById('speed').textContent = speed ? `${speed.tokensPerSecond.toFixed(1)} tok/s`
+      : fromTranscript ? '暂不支持' : '等待有效请求';
     shadow.getElementById('ttft').textContent = speed?.ttftSeconds !== null && speed?.ttftSeconds !== undefined ? `${speed.ttftSeconds.toFixed(2)} 秒` : '—';
-    const noteModel = speed?.model || context?.model || domModel;
-    shadow.getElementById('speedNote').textContent = !speed ? '速度来自请求完成后的元数据，不是瞬时速度。'
+    const noteModel = speed?.model || context?.model || domModel || resolvedEndpoint;
+    shadow.getElementById('speedNote').textContent = !speed
+      ? (fromTranscript
+        ? `已从本地只读对话记录恢复 token 统计${context?.maxTokensEstimated ? '；容量为参考上限估算' : '；当前模型容量未知'}。`
+        : '速度来自请求完成后的元数据，不是瞬时速度。')
       : `${speed.basis === 'response' ? '按可见输出计算' : '输出字段不全，按总输出计算'}${speed.shortSample ? '；短样本波动较大' : ''}。${noteModel ? '采样模型：' + noteModel : ''}`;
+    const liveNote = fromConversationDb
+      ? '数据来自本地只读对话数据库。'
+      : fromTranscript
+        ? '数据来自本地只读 transcript.jsonl（最近已生成步骤）。'
+        : '上下文为最近请求开始时的宿主估算。';
     shadow.getElementById('updated').textContent = data?.state === 'live'
-      ? `采集于 ${new Date(data.sampledAt).toLocaleTimeString()}；上下文为最近请求开始时的宿主估算。`
+      ? `采集于 ${new Date(data.sampledAt).toLocaleTimeString()}；${liveNote}`
       : pending ? '正在读取本地统计…' : '当前统计不可用，将自动重试；不影响其他增强功能。';
     positionCard();
   }
@@ -117,7 +150,7 @@ function installContextWidget(win, doc, enabled, report, readConversationId) {
       .indicator{display:flex;align-items:center;justify-content:center;gap:3px;height:28px;box-sizing:border-box;min-width:28px;font-variant-numeric:tabular-nums}.indicator svg{width:24px;height:24px;flex:none}.ring-track{opacity:.17}.ring-fill{transform:rotate(-90deg);transform-origin:12px 12px}.ring-number{font:700 7px system-ui,sans-serif;fill:currentColor}.indicator[data-tone=normal]{color:inherit}.indicator[data-tone=low]{color:#6faec7}
       button:hover,button:focus-visible{background:color-mix(in srgb,currentColor 10%,transparent)}button:focus-visible{outline:1px solid currentColor}button[data-tone=medium]{color:#c69026}button[data-tone=high]{color:#e16e65}
       .card{box-sizing:border-box;position:fixed;inset:auto;margin:0;z-index:2147483000;max-height:calc(100vh - 16px);overflow:auto;padding:14px;border-radius:10px;border:1px solid var(--vscode-widget-border,#7776);background:var(--vscode-editorWidget-background,Canvas);color:var(--vscode-editor-foreground,CanvasText);box-shadow:0 8px 24px #0003;font:12px system-ui,sans-serif}
-      [hidden]{display:none!important}.head{display:flex;justify-content:space-between;align-items:center}.head button{font-size:16px}dl{margin:10px 0}dl div{display:flex;gap:12px;justify-content:space-between;margin:8px 0}dt{opacity:.7}dd{margin:0;max-width:65%;text-align:right;overflow-wrap:anywhere}.note{font-size:11px;line-height:1.6;opacity:.7;margin:8px 0 0}
+      [hidden]{display:none!important}.head{display:flex;justify-content:space-between;align-items:center}.head button{font-size:16px}dl{margin:10px 0}dl div{display:flex;gap:12px;justify-content:space-between;margin:8px 0}dt{opacity:.7;white-space:nowrap;flex:none}dd{margin:0;max-width:65%;text-align:right;overflow-wrap:anywhere}.note{font-size:11px;line-height:1.6;opacity:.7;margin:8px 0 0}
     `));
     shadow.appendChild(make("div", {"id": "strip", "class": "strip"},
       make("button", {"id": "trigger", "class": "indicator", "type": "button", "aria-expanded": "false", "aria-controls": "details", "aria-label": "上下文估算"},
