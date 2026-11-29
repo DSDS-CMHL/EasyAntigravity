@@ -11,7 +11,7 @@ permissions:
 
 jobs:
   version:
-    if: github.event_name != 'push' || !contains(github.event.head_commit.message, '[ci-tag-only]')
+    if: github.ref_type == 'tag' || github.event_name != 'push' || !contains(github.event.head_commit.message, '[ci-tag-only]')
     runs-on: ubuntu-latest
     outputs:
       version: ${{ steps.pkg.outputs.version }}
