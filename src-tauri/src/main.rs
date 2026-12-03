@@ -98,7 +98,6 @@ fn setup_tray(app: &tauri::App) -> tauri::Result<()> {
     )?;
 
     let mut builder = TrayIconBuilder::with_id("easyag-tray")
-        .tooltip("EasyAntigravity Lite")
         .menu(&menu)
         .show_menu_on_left_click(cfg!(target_os = "macos"))
         .on_menu_event(|app, event| match event.id.as_ref() {
@@ -126,9 +125,14 @@ fn setup_tray(app: &tauri::App) -> tauri::Result<()> {
         let icon = tauri::image::Image::from_bytes(include_bytes!("../icons/tray-template.png"))?;
         builder = builder.icon(icon).icon_as_template(true);
     }
+    // macOS NSStatusItem tooltips can get orphaned (layer=103 NSToolTipWindow) across
+    // left-click menu opens or ActivationPolicy transitions; only attach tooltip on non-macOS.
     #[cfg(not(target_os = "macos"))]
-    if let Some(icon) = app.default_window_icon().cloned() {
-        builder = builder.icon(icon);
+    {
+        builder = builder.tooltip("EasyAntigravity Lite");
+        if let Some(icon) = app.default_window_icon().cloned() {
+            builder = builder.icon(icon);
+        }
     }
     builder.build(app)?;
     Ok(())
